@@ -13,6 +13,7 @@ from telegram_crawler.models import ChannelRecord, ChannelStatus, parse_subscrib
 from telegram_crawler.parser import is_hub_channel, parse_channel_page, parse_history_page
 from telegram_crawler.persian import detect_persian
 from telegram_crawler.storage import ChannelStorage
+from telegram_crawler.web_discoverer import LyzemDiscoverer
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +26,14 @@ class CrawlerEngine:
         config: CrawlerConfig,
         storage: ChannelStorage,
         fetcher: TelegramFetcher,
+        discoverer: LyzemDiscoverer | None = None,
     ) -> None:
         self._config = config
         self._storage = storage
         self._fetcher = fetcher
+        self._discoverer = discoverer
+        self._active_discoverer: LyzemDiscoverer | None = None
+        self._refill_lock = asyncio.Lock()
         self._stop_requested = False
         self._condition: asyncio.Condition | None = None
         self._stop_event: asyncio.Event | None = None
@@ -156,40 +161,179 @@ class CrawlerEngine:
         )
         return total_added
 
-    async def _refill_queue(self) -> int:
-        """Reload seeds and recrawl due hubs to replenish the pending queue in watch mode."""
-        seeds = load_seeds(self._config.seeds_file, self._config.extra_seeds)
-        added_seeds = await self._storage.add_candidates(
-            seeds,
-            discovered_from=None,
-            is_seed=True,
-        )
-        if added_seeds > 0:
-            logger.info("Watch maintenance queued %d new seeds", added_seeds)
-            return added_seeds
-
-        stats = await self._storage.get_stats()
-        if stats.get("pending", 0) > 0:
-            return int(stats["pending"])
-
-        due_hubs = await self._storage.get_due_hubs(
-            min_discovered=self._config.hub_min_discovered,
-            stale_hours=self._config.hub_recrawl_hours,
-            limit=10,
-        )
+    async def _deepen_channel(
+        self,
+        username: str,
+        last_before: str | None,
+        pages_crawled: int,
+    ) -> int:
+        """Backfill unpaginated legacy channels or continue deeper ``?before=`` history."""
+        crawled_at = self._utc_now_iso()
         total_added = 0
-        for hub_username, last_before in due_hubs:
-            if self._stop_requested:
-                break
-            total_added += await self._recrawl_hub(hub_username, last_before)
+        extra_pages = 0
+        next_before = last_before
+        latest_before: str | None = last_before
+        history_exhausted = False
 
-        if total_added > 0:
-            logger.info(
-                "Hub recrawl scanned %d due hubs and queued %d new channels",
-                len(due_hubs),
-                total_added,
+        if pages_crawled == 0 or not next_before:
+            fetch_res = await self._fetcher.fetch_channel(username)
+            if fetch_res.error or fetch_res.not_found or fetch_res.redirected_away or not fetch_res.html:
+                await self._storage.mark_hub_recrawled(
+                    username,
+                    extra_discovered=0,
+                    extra_pages=1,
+                    last_history_before=None,
+                    crawled_at=crawled_at,
+                    history_exhausted=True,
+                )
+                return 0
+
+            parsed = parse_channel_page(
+                username,
+                fetch_res.html,
+                final_url=fetch_res.final_url,
             )
+            extra_pages += 1
+            if not parsed.is_valid:
+                await self._storage.mark_hub_recrawled(
+                    username,
+                    extra_discovered=0,
+                    extra_pages=extra_pages,
+                    last_history_before=None,
+                    crawled_at=crawled_at,
+                    history_exhausted=True,
+                )
+                return 0
+
+            if parsed.discovered_usernames:
+                total_added += await self._storage.add_candidates(
+                    parsed.discovered_usernames,
+                    discovered_from=username,
+                )
+            next_before = parsed.next_before
+            latest_before = next_before
+            if not next_before:
+                history_exhausted = True
+
+        history_steps = 0
+        zero_streak = 0
+        while history_steps < 5 and next_before and not self._stop_requested:
+            page_res = await self._fetcher.fetch_channel_page(username, before=next_before)
+            if page_res.error:
+                break
+            if page_res.not_found or page_res.redirected_away or not page_res.html:
+                history_exhausted = True
+                break
+            page_disc, next_before = parse_history_page(username, page_res.html)
+            extra_pages += 1
+            history_steps += 1
+            if next_before:
+                latest_before = next_before
+            else:
+                history_exhausted = True
+                latest_before = None
+
+            added_page = (
+                await self._storage.add_candidates(page_disc, discovered_from=username)
+                if page_disc
+                else 0
+            )
+            total_added += added_page
+            if added_page == 0:
+                zero_streak += 1
+            else:
+                zero_streak = 0
+            if zero_streak >= 2:
+                history_exhausted = True
+                latest_before = None
+                break
+
+        await self._storage.mark_hub_recrawled(
+            username,
+            extra_discovered=total_added,
+            extra_pages=extra_pages,
+            last_history_before=latest_before,
+            crawled_at=crawled_at,
+            history_exhausted=history_exhausted,
+        )
         return total_added
+
+    async def _refill_queue(self) -> int:
+        """Replenish pending channels via seeds, external web discovery, backfill, and due hubs."""
+        async with self._refill_lock:
+            total_added = 0
+
+            seeds = load_seeds(self._config.seeds_file, self._config.extra_seeds)
+            added_seeds = await self._storage.add_candidates(
+                seeds,
+                discovered_from=None,
+                is_seed=True,
+            )
+            if added_seeds > 0:
+                logger.info("Refill queued %d new seeds", added_seeds)
+                total_added += added_seeds
+                await self._wake_workers()
+
+            if self._active_discoverer is not None and not self._stop_requested:
+                try:
+                    ext_usernames = await self._active_discoverer.discover_batch(pages_budget=8)
+                except Exception:
+                    logger.exception("External web discovery batch failed")
+                    ext_usernames = []
+                if ext_usernames:
+                    added_ext = await self._storage.add_candidates(
+                        ext_usernames,
+                        discovered_from="lyzem_search",
+                    )
+                    if added_ext > 0:
+                        logger.info(
+                            "Web discovery found %d channels (%d newly queued)",
+                            len(ext_usernames),
+                            added_ext,
+                        )
+                        total_added += added_ext
+                        await self._wake_workers()
+
+            if not self._stop_requested:
+                deepenable = await self._storage.get_deepenable_channels(
+                    max_pages=self._config.max_deep_pages,
+                    limit=5,
+                )
+                deep_added = 0
+                for uname, last_before, pages_crawled in deepenable:
+                    if self._stop_requested:
+                        break
+                    deep_added += await self._deepen_channel(uname, last_before, pages_crawled)
+                if deep_added > 0:
+                    logger.info(
+                        "Deep backfill scanned %d channels and queued %d new candidates",
+                        len(deepenable),
+                        deep_added,
+                    )
+                    total_added += deep_added
+                    await self._wake_workers()
+
+            if total_added == 0 and not self._stop_requested:
+                due_hubs = await self._storage.get_due_hubs(
+                    min_discovered=self._config.hub_min_discovered,
+                    stale_hours=self._config.hub_recrawl_hours,
+                    limit=5,
+                )
+                hub_added = 0
+                for hub_username, last_before in due_hubs:
+                    if self._stop_requested:
+                        break
+                    hub_added += await self._recrawl_hub(hub_username, last_before)
+                if hub_added > 0:
+                    logger.info(
+                        "Hub recrawl scanned %d due hubs and queued %d new channels",
+                        len(due_hubs),
+                        hub_added,
+                    )
+                    total_added += hub_added
+                    await self._wake_workers()
+
+            return total_added
 
     async def run(self) -> dict[str, int]:
         """Run the crawl until queue exhaustion, `max_channels`, or stop request."""
@@ -314,19 +458,62 @@ class CrawlerEngine:
 
         num_workers = max(1, self._config.workers)
         logger.info(
-            "Starting crawl with %d workers (max_channels=%s, watch=%s, history_pages=%d, max_hub_pages=%d)",
+            "Starting crawl with %d workers (max_channels=%s, watch=%s, web_discovery=%s, history_pages=%d, max_hub_pages=%d)",
             num_workers,
             self._config.max_channels,
             self._config.watch,
+            self._config.enable_web_discovery or self._discoverer is not None,
             self._config.history_pages,
             self._config.max_hub_pages,
         )
 
+        owns_discoverer = False
+        if self._discoverer is not None:
+            self._active_discoverer = self._discoverer
+        elif self._config.enable_web_discovery:
+            self._active_discoverer = LyzemDiscoverer(self._config.db_path)
+            owns_discoverer = True
+
+        async def _feeder_loop() -> None:
+            while not self._stop_requested:
+                if (
+                    self._config.max_channels is not None
+                    and claimed_this_run >= self._config.max_channels
+                ):
+                    return
+                try:
+                    pending_high = await self._storage.count_pending(min_priority=50)
+                    if pending_high < self._config.low_watermark:
+                        await self._refill_queue()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Proactive queue feeder iteration failed")
+
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+                    return
+                except asyncio.TimeoutError:
+                    continue
+
         try:
+            if owns_discoverer and self._active_discoverer is not None:
+                await self._active_discoverer.__aenter__()
+
             async with asyncio.TaskGroup() as tg:
-                for i in range(num_workers):
-                    tg.create_task(worker(i + 1))
+                feeder_task = (
+                    tg.create_task(_feeder_loop())
+                    if self._config.watch
+                    else None
+                )
+                worker_tasks = [tg.create_task(worker(i + 1)) for i in range(num_workers)]
+                await asyncio.gather(*worker_tasks)
+                if feeder_task is not None and not feeder_task.done():
+                    feeder_task.cancel()
         finally:
+            if owns_discoverer and self._active_discoverer is not None:
+                await self._active_discoverer.aclose()
+            self._active_discoverer = None
             self._condition = None
             self._stop_event = None
             self._loop = None

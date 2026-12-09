@@ -48,6 +48,15 @@ CREATE INDEX IF NOT EXISTS idx_channels_pending_priority ON channels(status, pri
 CREATE INDEX IF NOT EXISTS idx_channels_subscribers ON channels(status, subscribers_count DESC);
 CREATE INDEX IF NOT EXISTS idx_channels_hubs ON channels(status, discovered_count DESC);
 CREATE INDEX IF NOT EXISTS idx_channels_crawled_at ON channels(status, crawled_at DESC);
+CREATE TABLE IF NOT EXISTS discovery_cursors (
+    source TEXT NOT NULL,
+    query TEXT NOT NULL,
+    next_page INTEGER NOT NULL DEFAULT 1,
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    total_found INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT,
+    PRIMARY KEY (source, query)
+);
 """
 
 
@@ -346,6 +355,46 @@ class ChannelStorage:
             ).fetchall()
             return [(row["username"], row["last_history_before"]) for row in rows]
 
+    async def count_pending(self, min_priority: int = 0) -> int:
+        """Return the count of pending channels with at least ``min_priority``."""
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM channels WHERE status = ? AND priority >= ?",
+                (ChannelStatus.PENDING.value, min_priority),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    async def get_deepenable_channels(
+        self,
+        max_pages: int = 50,
+        limit: int = 10,
+    ) -> list[tuple[str, str | None, int]]:
+        """Return completed channels that have never been paginated or still have history cursors."""
+        if limit <= 0:
+            return []
+        async with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT username, last_history_before, pages_crawled
+                FROM channels
+                WHERE status = ?
+                  AND (
+                      pages_crawled = 0
+                      OR (last_history_before IS NOT NULL AND pages_crawled < ?)
+                  )
+                ORDER BY (pages_crawled = 0) DESC,
+                         discovered_count DESC,
+                         COALESCE(subscribers_count, 0) DESC,
+                         rowid ASC
+                LIMIT ?
+                """,
+                (ChannelStatus.COMPLETED.value, max_pages, limit),
+            ).fetchall()
+            return [
+                (row["username"], row["last_history_before"], int(row["pages_crawled"]))
+                for row in rows
+            ]
+
     async def mark_hub_recrawled(
         self,
         username: str,
@@ -353,22 +402,37 @@ class ChannelStorage:
         extra_pages: int,
         last_history_before: str | None,
         crawled_at: str,
+        *,
+        history_exhausted: bool = False,
     ) -> None:
         """Incrementally update discovery/page counters and recrawl cursor for a hub channel."""
         key = username.strip().lstrip("@").lower()
         async with self._lock:
             with self._conn:
-                self._conn.execute(
-                    """
-                    UPDATE channels
-                    SET discovered_count = discovered_count + ?,
-                        pages_crawled = pages_crawled + ?,
-                        last_history_before = COALESCE(?, last_history_before),
-                        crawled_at = ?
-                    WHERE username = ?
-                    """,
-                    (extra_discovered, extra_pages, last_history_before, crawled_at, key),
-                )
+                if history_exhausted:
+                    self._conn.execute(
+                        """
+                        UPDATE channels
+                        SET discovered_count = discovered_count + ?,
+                            pages_crawled = pages_crawled + ?,
+                            last_history_before = NULL,
+                            crawled_at = ?
+                        WHERE username = ?
+                        """,
+                        (extra_discovered, extra_pages, crawled_at, key),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE channels
+                        SET discovered_count = discovered_count + ?,
+                            pages_crawled = pages_crawled + ?,
+                            last_history_before = COALESCE(?, last_history_before),
+                            crawled_at = ?
+                        WHERE username = ?
+                        """,
+                        (extra_discovered, extra_pages, last_history_before, crawled_at, key),
+                    )
 
     async def get_channel(self, username: str) -> ChannelRecord | None:
         """Fetch a single channel record by username, or ``None`` if absent."""

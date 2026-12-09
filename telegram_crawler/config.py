@@ -50,6 +50,9 @@ class CrawlerConfig:
     hub_recrawl_hours: float = 12.0
     watch: bool = False
     idle_sleep: float = 30.0
+    enable_web_discovery: bool = False
+    low_watermark: int = 200
+    max_deep_pages: int = 50
     proxy_file: Path | None = None
     adaptive_delay: bool = True
     log_file: Path = Path("crawler.log")
@@ -257,6 +260,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Sleep duration in seconds when idle in watch mode (default: 30.0).",
     )
     parser.add_argument(
+        "--enable-web-discovery",
+        action="store_true",
+        help="Enable continuous external Persian channel discovery (Lyzem search).",
+    )
+    parser.add_argument(
+        "--low-watermark",
+        type=int,
+        default=200,
+        help="Proactively refill queue when high-priority pending drops below this count (default: 200).",
+    )
+    parser.add_argument(
+        "--max-deep-pages",
+        type=int,
+        default=50,
+        help="Maximum cumulative history pages to backfill per completed channel (default: 50).",
+    )
+    parser.add_argument(
         "--proxy-file",
         type=Path,
         default=None,
@@ -307,6 +327,9 @@ def parse_args(argv: Sequence[str] | None = None) -> CrawlerConfig:
         hub_recrawl_hours=ns.hub_recrawl_hours,
         watch=ns.watch,
         idle_sleep=ns.idle_sleep,
+        enable_web_discovery=ns.enable_web_discovery,
+        low_watermark=ns.low_watermark,
+        max_deep_pages=ns.max_deep_pages,
         proxy_file=ns.proxy_file,
         adaptive_delay=ns.adaptive_delay,
         log_file=ns.log_file,
