@@ -1,0 +1,20 @@
+# Default Persian Telegram seed channels (one username or t.me link per line).
+# Blank lines and comments starting with # are ignored.
+
+# Technology & Startups
+zoomit
+digiato
+
+# Sports
+varzesh3
+
+# News & Current Affairs
+isna94
+khabaronline_ir
+asriran_official
+tasnimnews
+mehrnews
+akhbarefori
+
+# Finance & Markets
+tgju_org
