@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import logging.handlers
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,14 @@ class CrawlerConfig:
     max_channels: int | None = None
     discover_from_non_persian: bool = False
     retry_errors: bool = False
+    history_pages: int = 2
+    max_hub_pages: int = 15
+    hub_min_discovered: int = 3
+    hub_recrawl_hours: float = 12.0
+    watch: bool = False
+    idle_sleep: float = 30.0
+    proxy_file: Path | None = None
+    adaptive_delay: bool = True
     log_file: Path = Path("crawler.log")
     log_level: str = "INFO"
     user_agent: str = (
@@ -111,7 +120,12 @@ def setup_logging(log_file: Path, log_level: str = "INFO") -> logging.Logger:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_file,
+        maxBytes=20 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
     file_handler.setLevel(numeric_level)
     file_handler.setFormatter(formatter)
 
@@ -208,6 +222,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Re-queue previously failed ('error') channels as 'pending' on startup.",
     )
     parser.add_argument(
+        "--history-pages",
+        type=int,
+        default=2,
+        help="Number of preview history pages to fetch per channel (default: 2).",
+    )
+    parser.add_argument(
+        "--max-hub-pages",
+        type=int,
+        default=15,
+        help="Maximum history pages to crawl when recrawling a hub channel (default: 15).",
+    )
+    parser.add_argument(
+        "--hub-min-discovered",
+        type=int,
+        default=3,
+        help="Minimum discovered channels to qualify as a hub (default: 3).",
+    )
+    parser.add_argument(
+        "--hub-recrawl-hours",
+        type=float,
+        default=12.0,
+        help="Hours before a hub channel becomes eligible for recrawl (default: 12.0).",
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Keep running in watch mode to recrawl stale hubs and new candidates.",
+    )
+    parser.add_argument(
+        "--idle-sleep",
+        type=float,
+        default=30.0,
+        help="Sleep duration in seconds when idle in watch mode (default: 30.0).",
+    )
+    parser.add_argument(
+        "--proxy-file",
+        type=Path,
+        default=None,
+        help="Optional path to a file containing HTTP/SOCKS proxy URLs.",
+    )
+    parser.add_argument(
+        "--no-adaptive-delay",
+        dest="adaptive_delay",
+        action="store_false",
+        default=True,
+        help="Disable adaptive request delay scaling.",
+    )
+    parser.add_argument(
         "--log-file",
         type=Path,
         default=Path("crawler.log"),
@@ -239,6 +301,14 @@ def parse_args(argv: Sequence[str] | None = None) -> CrawlerConfig:
         max_channels=ns.max_channels,
         discover_from_non_persian=ns.discover_from_non_persian,
         retry_errors=ns.retry_errors,
+        history_pages=ns.history_pages,
+        max_hub_pages=ns.max_hub_pages,
+        hub_min_discovered=ns.hub_min_discovered,
+        hub_recrawl_hours=ns.hub_recrawl_hours,
+        watch=ns.watch,
+        idle_sleep=ns.idle_sleep,
+        proxy_file=ns.proxy_file,
+        adaptive_delay=ns.adaptive_delay,
         log_file=ns.log_file,
         log_level=ns.log_level,
     )

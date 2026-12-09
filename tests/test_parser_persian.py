@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
+import httpx
 from bs4 import BeautifulSoup
 
 # Ensure the workspace root is importable when invoked as `pytest tests/test_parser_persian.py`.
@@ -12,8 +14,18 @@ _ROOT = str(Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from telegram_crawler.parser import extract_discovered_usernames, parse_channel_page
+from telegram_crawler.parser import (
+    extract_discovered_usernames,
+    is_hub_channel,
+    parse_channel_page,
+    parse_history_page,
+)
 from telegram_crawler.persian import detect_persian, is_persian_channel
+from telegram_crawler.seed_finder import (
+    CURATED_PERSIAN_SEEDS,
+    format_seeds_file,
+    verify_seeds_live,
+)
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -300,3 +312,189 @@ def test_extract_discovered_usernames_standalone() -> None:
     )
     found = extract_discovered_usernames(about, soup=soup, self_username="self_chan")
     assert found == ["alpha_chan", "beta_chan", "gamma_chan", "delta_chan"]
+
+
+def test_detect_persian_english_brand_with_short_persian_bio_and_posts() -> None:
+    res_bio = detect_persian(
+        title="Awesome Tech & Crypto Updates Official Channel",
+        about="فناوری",
+    )
+    assert res_bio.is_persian is True
+
+    res_posts = detect_persian(
+        title="Awesome Tech & Crypto Updates Official Channel",
+        about="ایران",
+        sample_texts=[
+            "امروز قیمت ارز دیجیتال در بازار ایران تغییر کرد.",
+            "این کانال برای پوشش اخبار فناوری است.",
+        ],
+    )
+    assert res_posts.is_persian is True
+
+    res_persian_ads = detect_persian(
+        title="\u200c Do You Know | مجله ™",
+        about="سفارش تبلیغات و مطالب معتبر هستند اگر سوال شود اطلاع رسانی خواهد شد",
+    )
+    assert res_persian_ads.is_persian is True
+
+
+def test_parse_next_before_extraction() -> None:
+    html_data_before = """
+    <html><body>
+      <div class="tgme_channel_info">
+        <div class="tgme_channel_info_header">
+          <div class="tgme_channel_info_header_title">کانال تست</div>
+        </div>
+      </div>
+      <div class="tgme_channel_history">
+        <a class="tme_messages_more js-messages_more"
+           href="/s/test_chan?before=9876"
+           data-before="4321">Load more</a>
+      </div>
+    </body></html>
+    """
+    parsed_data = parse_channel_page("test_chan", html_data_before)
+    assert parsed_data.next_before == "4321"
+
+    html_href_only = """
+    <html><body>
+      <div class="tgme_channel_info">
+        <div class="tgme_channel_info_header">
+          <div class="tgme_channel_info_header_title">کانال تست</div>
+        </div>
+      </div>
+      <div class="tgme_channel_history">
+        <a href="https://t.me/s/test_chan?before=12345">Older posts</a>
+      </div>
+    </body></html>
+    """
+    parsed_href = parse_channel_page("test_chan", html_href_only)
+    assert parsed_href.next_before == "12345"
+
+    html_none = _read_fixture("persian_channel.html")
+    parsed_none = parse_channel_page("zoomit_test", html_none)
+    assert parsed_none.next_before is None
+
+
+def test_parse_history_page() -> None:
+    history_html = """
+    <div class="tgme_channel_history">
+      <a class="tme_messages_more" href="/s/hub_chan?before=555" data-before="555">More</a>
+      <div class="tgme_widget_message">
+        <div class="tgme_widget_message_text">معرفی @first_chan و @hub_chan</div>
+        <a class="tgme_widget_message_inline_button" href="https://t.me/second_chan">عضویت</a>
+      </div>
+    </div>
+    <header class="tgme_header">
+      <a href="https://t.me/outside_header_channel">Ignore</a>
+    </header>
+    """
+    discovered, next_before = parse_history_page("hub_chan", history_html)
+    assert discovered == ["first_chan", "second_chan"]
+    assert next_before == "555"
+
+    assert parse_history_page("hub_chan", "   ") == ([], None)
+
+
+def test_extract_discovered_usernames_zwnj_and_extra_widgets() -> None:
+    about = "همراهی با @alpha_chan\u200c و متن\u200c@beta_chan\u200cادامه و https://t.me/gamma_chan\u200cمتن"
+    soup = BeautifulSoup(
+        """
+        <header class="tgme_header">
+          <a href="https://t.me/outside_header_channel">Ignore</a>
+        </header>
+        <div class="tgme_channel_history">
+          <div class="tgme_widget_message_text">سلام به @delta_chan\u200cعزیز</div>
+        </div>
+        <a class="tgme_widget_message_inline_button" href="https://t.me/inline_btn_chan">Join</a>
+        <div class="tgme_widget_message_forwarded_from_name">
+          <a href="https://t.me/forwarded_chan">Forwarded</a>
+        </div>
+        <div class="tgme_widget_message_link_preview">
+          <a href="https://t.me/preview_chan">Preview</a>
+        </div>
+        """,
+        "html.parser",
+    )
+    found = extract_discovered_usernames(about, soup=soup, self_username="self_chan")
+    assert found == [
+        "alpha_chan",
+        "beta_chan",
+        "gamma_chan",
+        "delta_chan",
+        "inline_btn_chan",
+        "forwarded_chan",
+        "preview_chan",
+    ]
+    assert "outside_header_channel" not in found
+
+
+def test_is_hub_channel() -> None:
+    assert is_hub_channel("کانال عادی", "اخبار روز", 1000, 3) is True
+    assert is_hub_channel("کانال عادی", "اخبار روز", 1000, 2) is False
+    assert is_hub_channel("کانال بزرگ", "اخبار روز", 50_000, 0) is True
+
+    for kw in (
+        "تبلیغات",
+        "گسترده",
+        "تبادل",
+        "فهرست",
+        "لیست کانال",
+        "دایرکتوری",
+        "معرفی کانال",
+        "تعرفه",
+        "بنر",
+        "اخبار فوری",
+    ):
+        assert is_hub_channel(f"کانال {kw}", None, 100, 0) is True
+        assert is_hub_channel("کانال تست", f"بخش {kw} ما", 100, 0) is True
+
+
+def test_curated_persian_seeds_catalog() -> None:
+    assert len(CURATED_PERSIAN_SEEDS) >= 180
+    assert len(CURATED_PERSIAN_SEEDS) == len(set(CURATED_PERSIAN_SEEDS))
+    for hub in (
+        "ava_tab",
+        "gostarde_maino",
+        "rouz_tab",
+        "ads_fori",
+        "adsfarakav",
+        "utbazar",
+        "ostanha_tarefe",
+    ):
+        assert hub in CURATED_PERSIAN_SEEDS
+
+
+def test_verify_seeds_live_mocked_and_format() -> None:
+    persian_html = _read_fixture("persian_channel.html")
+    arabic_html = _read_fixture("arabic_channel.html")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/s/digiato":
+            return httpx.Response(200, text=persian_html)
+        if path == "/s/arabic_chan":
+            return httpx.Response(200, text=arabic_html)
+        if path == "/s/redirected_chan":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://t.me/redirected_chan"},
+            )
+        if path == "/redirected_chan":
+            return httpx.Response(200, text=persian_html)
+        return httpx.Response(404, text="Not found")
+
+    transport = httpx.MockTransport(handler)
+    verified = asyncio.run(
+        verify_seeds_live(
+            ["digiato", "arabic_chan", "redirected_chan", "missing_chan"],
+            concurrency=2,
+            transport=transport,
+        )
+    )
+    assert len(verified) == 1
+    assert verified[0]["username"] == "digiato"
+    assert verified[0]["category"] == "Tech, AI & Programming"
+
+    formatted = format_seeds_file(verified)
+    assert "# Tech, AI & Programming\ndigiato" in formatted

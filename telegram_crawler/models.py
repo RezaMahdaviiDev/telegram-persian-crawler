@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Any
 
@@ -97,6 +98,84 @@ _TELEGRAM_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DIGIT_TRANSLATION = str.maketrans(
+    {
+        "۰": "0",
+        "۱": "1",
+        "۲": "2",
+        "۳": "3",
+        "۴": "4",
+        "۵": "5",
+        "۶": "6",
+        "۷": "7",
+        "۸": "8",
+        "۹": "9",
+        "٠": "0",
+        "١": "1",
+        "٢": "2",
+        "٣": "3",
+        "٤": "4",
+        "٥": "5",
+        "٦": "6",
+        "٧": "7",
+        "٨": "8",
+        "٩": "9",
+        "٬": ",",
+        "٫": ".",
+        "\u00a0": " ",
+        "\u202f": " ",
+        "\u200c": " ",
+    }
+)
+
+_SUBSCRIBERS_RE = re.compile(
+    r"(?<![-\w.,])(\d+(?:[,\s]+\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*([KMB])?(?![\w.,])",
+    re.IGNORECASE,
+)
+
+_LOW_PRIORITY_USERNAME_RE = re.compile(
+    r"(?:bot$|_admin(?:$|_)|^admin_|_support(?:$|_)|^support_|^ertebat_|_ertebat_|_ads(?:$|_)|marketer)"
+)
+
+_SUBSCRIBER_MULTIPLIERS: dict[str, int] = {
+    "K": 1_000,
+    "M": 1_000_000,
+    "B": 1_000_000_000,
+}
+
+
+def parse_subscribers_count(text: str | None) -> int | None:
+    """Parse Telegram subscriber strings like ``'1.31M subscribers'`` or ``'۱۲۳۴'`` into an integer."""
+    if not isinstance(text, str):
+        return None
+    normalized = text.translate(_DIGIT_TRANSLATION).strip()
+    if not normalized:
+        return None
+
+    match = _SUBSCRIBERS_RE.search(normalized)
+    if match is None:
+        return None
+
+    number_str = re.sub(r"[,\s]+", "", match.group(1))
+    suffix = match.group(2).upper() if match.group(2) else ""
+    try:
+        value = Decimal(number_str)
+    except InvalidOperation:
+        return None
+
+    multiplier = _SUBSCRIBER_MULTIPLIERS.get(suffix, 1)
+    return int(value * multiplier)
+
+
+def classify_candidate_priority(username: str, *, is_seed: bool = False) -> int:
+    """Assign queue priority: 100 for seeds, 10 for bot/support/admin/ad accounts, 50 otherwise."""
+    if is_seed:
+        return 100
+    lowered = username.strip().lstrip("@").lower()
+    if _LOW_PRIORITY_USERNAME_RE.search(lowered):
+        return 10
+    return 50
+
 
 def normalize_username(raw: str, *, allow_s_prefix: bool = False) -> str | None:
     """Normalize a raw Telegram username or t.me link into a canonical lowercase username.
@@ -176,6 +255,7 @@ class ParsedChannel:
     is_verified: bool = False
     sample_texts: list[str] = field(default_factory=list)
     discovered_usernames: list[str] = field(default_factory=list)
+    next_before: str | None = None
 
 
 @dataclass(slots=True)
@@ -191,6 +271,11 @@ class ChannelRecord:
     is_verified: bool = False
     discovered_from: str | None = None
     crawled_at: str | None = None
+    subscribers_count: int | None = None
+    mention_count: int = 1
+    discovered_count: int = 0
+    pages_crawled: int = 1
+    last_history_before: str | None = None
 
     def to_jsonl_dict(self) -> dict[str, Any]:
         """Serialize this channel record into the JSONL export schema."""
@@ -200,6 +285,7 @@ class ChannelRecord:
             "is_persian": self.status == ChannelStatus.COMPLETED,
             "title": self.title,
             "subscribers_text": self.subscribers_text,
+            "subscribers_count": self.subscribers_count,
             "about": self.about,
             "avatar_url": self.avatar_url,
             "is_verified": bool(self.is_verified),

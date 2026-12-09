@@ -15,6 +15,10 @@ _SHORT_HEADER_ALPHA_THRESHOLD = 15
 # to consider a channel potentially Persian.
 _MIN_ARABIC_SCRIPT_RATIO = 0.15
 
+# Relaxed ratio when an English-branded channel has a short, unambiguously Persian
+# bio/title (no Arabic-only or Urdu-only letters and explicit Persian signal).
+_RELAXED_ENGLISH_BRAND_RATIO = 0.05
+
 # Positive and negative character sets.
 PERSIAN_SPECIFIC_LETTERS: frozenset[str] = frozenset("پچژگ")
 PERSIAN_KY_LETTERS: frozenset[str] = frozenset("کی")
@@ -29,15 +33,48 @@ PERSIAN_COMMON_WORDS: frozenset[str] = frozenset(
         "برای",
         "این",
         "ایران",
+        "تهران",
+        "کشور",
+        "استان",
+        "شهر",
         "کانال",
         "رسمی",
         "اخبار",
+        "خبر",
+        "خبرفوری",
+        "اخبارفوری",
+        "خبرگزاری",
         "می",
+        "نمی",
         "خود",
+        "خودرو",
         "شود",
         "شده",
+        "باشد",
+        "باشید",
+        "هستیم",
+        "هستند",
+        "دارد",
+        "دارند",
+        "بود",
+        "شد",
+        "کرد",
+        "کنید",
+        "شوید",
+        "خواهد",
+        "خواهید",
+        "توانید",
         "نیز",
         "همه",
+        "همراه",
+        "شما",
+        "همین",
+        "همان",
+        "دیگر",
+        "ولی",
+        "اگر",
+        "یا",
+        "تا",
         "فناوری",
         "ورزش",
         "در",
@@ -46,6 +83,36 @@ PERSIAN_COMMON_WORDS: frozenset[str] = frozenset(
         "به",
         "که",
         "را",
+        "آموزش",
+        "رایگان",
+        "فروش",
+        "فروشگاه",
+        "خرید",
+        "قیمت",
+        "تخفیف",
+        "سفارش",
+        "پشتیبانی",
+        "تبلیغات",
+        "تعرفه",
+        "گسترده",
+        "تبادل",
+        "فهرست",
+        "مجله",
+        "هواشناسی",
+        "استخدام",
+        "دانشگاه",
+        "بورس",
+        "طلا",
+        "سکه",
+        "دلار",
+        "فیلم",
+        "آهنگ",
+        "کتاب",
+        "بیشتر",
+        "بهترین",
+        "جدیدترین",
+        "اولین",
+        "بزرگترین",
     }
 )
 
@@ -99,26 +166,8 @@ def _extract_script_words(text: str) -> list[str]:
     return words
 
 
-def detect_persian(
-    title: str | None = None,
-    about: str | None = None,
-    sample_texts: Sequence[str] | None = None,
-) -> PersianDetectionResult:
-    """Classify whether a Telegram channel is Persian based on title, bio, and sample posts.
-
-    Combines ``title`` and ``about`` first; if their combined alphabetic character count
-    is below 15 and ``sample_texts`` is provided, includes ``sample_texts`` as fallback
-    context (useful for channels with an English brand name and minimal bio).
-    """
-    header_parts = [part for part in (title, about) if part]
-    combined = "\n".join(header_parts)
-    header_alpha_count = sum(1 for ch in combined if _is_alpha_char(ch))
-
-    if header_alpha_count < _SHORT_HEADER_ALPHA_THRESHOLD and sample_texts:
-        sample_parts = [part for part in sample_texts if part]
-        if sample_parts:
-            combined = "\n".join([*header_parts, *sample_parts])
-
+def _analyze_text(text: str) -> tuple[int, int, int, int, int, int, float]:
+    """Compute script and vocabulary metrics for a combined text string."""
     alpha_count = 0
     arabic_script_count = 0
     persian_specific_count = 0
@@ -126,7 +175,7 @@ def detect_persian(
     arabic_only_count = 0
     urdu_only_count = 0
 
-    for ch in combined:
+    for ch in text:
         if not _is_alpha_char(ch):
             continue
         alpha_count += 1
@@ -142,6 +191,72 @@ def detect_persian(
         elif ch in URDU_ONLY_LETTERS:
             urdu_only_count += 1
 
+    words = _extract_script_words(text)
+    persian_word_count = sum(1 for word in words if word in PERSIAN_COMMON_WORDS)
+
+    score = (
+        persian_specific_count * 3.0
+        + persian_ky_count * 0.5
+        + persian_word_count * 2.0
+        - arabic_only_count * 1.5
+        - urdu_only_count * 3.0
+    )
+    return (
+        alpha_count,
+        arabic_script_count,
+        persian_specific_count,
+        arabic_only_count,
+        urdu_only_count,
+        persian_word_count,
+        score,
+    )
+
+
+def detect_persian(
+    title: str | None = None,
+    about: str | None = None,
+    sample_texts: Sequence[str] | None = None,
+) -> PersianDetectionResult:
+    """Classify whether a Telegram channel is Persian based on title, bio, and sample posts.
+
+    Combines ``title`` and ``about`` first; inspects ``sample_texts`` as fallback context
+    when header alphabetic characters are below 15, or when the header contains some
+    Arabic/Persian script alongside an English brand but has a low script ratio or
+    inconclusive score.
+    """
+    header_parts = [part for part in (title, about) if part]
+    combined = "\n".join(header_parts)
+    metrics = _analyze_text(combined)
+    (
+        alpha_count,
+        arabic_script_count,
+        persian_specific_count,
+        arabic_only_count,
+        urdu_only_count,
+        persian_word_count,
+        score,
+    ) = metrics
+
+    if sample_texts:
+        sample_parts = [part for part in sample_texts if part]
+        if sample_parts:
+            header_ratio = arabic_script_count / alpha_count if alpha_count > 0 else 0.0
+            needs_sample_fallback = alpha_count < _SHORT_HEADER_ALPHA_THRESHOLD or (
+                arabic_script_count > 0
+                and (header_ratio < _MIN_ARABIC_SCRIPT_RATIO or score <= 0.0)
+            )
+            if needs_sample_fallback:
+                combined = "\n".join([*header_parts, *sample_parts])
+                (
+                    alpha_count,
+                    arabic_script_count,
+                    persian_specific_count,
+                    arabic_only_count,
+                    urdu_only_count,
+                    persian_word_count,
+                    score,
+                ) = _analyze_text(combined)
+
     if alpha_count == 0:
         return PersianDetectionResult(
             is_persian=False,
@@ -152,18 +267,22 @@ def detect_persian(
         )
 
     arabic_script_ratio = arabic_script_count / alpha_count
-    words = _extract_script_words(combined)
-    persian_word_count = sum(1 for word in words if word in PERSIAN_COMMON_WORDS)
 
-    score = (
-        persian_specific_count * 3.0
-        + persian_ky_count * 0.5
-        + persian_word_count * 2.0
-        - arabic_only_count * 1.5
-        - urdu_only_count * 3.0
+    # Allow English-branded channels with a concise Persian bio/title when
+    # unambiguously Persian signals exist and no Arabic/Urdu-only markers appear.
+    has_unambiguous_persian = (
+        arabic_script_count >= 3
+        and arabic_only_count == 0
+        and urdu_only_count == 0
+        and (persian_specific_count >= 1 or persian_word_count >= 1)
+    )
+    min_ratio = (
+        _RELAXED_ENGLISH_BRAND_RATIO
+        if has_unambiguous_persian
+        else _MIN_ARABIC_SCRIPT_RATIO
     )
 
-    if arabic_script_ratio < _MIN_ARABIC_SCRIPT_RATIO:
+    if arabic_script_ratio < min_ratio:
         return PersianDetectionResult(
             is_persian=False,
             score=score,

@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -36,11 +36,16 @@ from .fetcher import TelegramFetcher
 from .models import ChannelRecord, ChannelStatus, normalize_username
 from .parser import parse_channel_page
 from .persian import detect_persian
-from .storage import ChannelStorage, _SCHEMA_SQL
+from .storage import ChannelStorage, ensure_schema
 
 logger = logging.getLogger(__name__)
 
 _MAX_TG_MESSAGE_LEN = 3900
+
+_CHANNEL_COLUMNS = (
+    "username, status, title, subscribers_text, subscribers_count, "
+    "discovered_count, about, avatar_url, is_verified, discovered_from, crawled_at"
+)
 
 _STATUS_LABELS_FA: dict[str, str] = {
     ChannelStatus.COMPLETED.value: "فارسی (تکمیل‌شده)",
@@ -95,19 +100,26 @@ class CrawlerBotService:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA busy_timeout=5000;")
-            conn.executescript(_SCHEMA_SQL)
+            ensure_schema(conn)
             conn.commit()
             yield conn
         finally:
             conn.close()
 
     def get_stats(self) -> dict[str, Any]:
-        """Return channel status counts, verified count, last crawl timestamp, and run state."""
+        """Return channel counts, crawl speed, hubs count, last crawl timestamp, and run state."""
         stats: dict[str, Any] = {status.value: 0 for status in ChannelStatus}
         stats["total"] = 0
         stats["verified"] = 0
         stats["last_crawled_at"] = None
+        stats["channels_per_min"] = 0.0
+        stats["channels_per_hour"] = 0
+        stats["hubs_count"] = 0
         stats["is_running"] = self.is_crawling
+
+        now = datetime.now(timezone.utc)
+        cutoff_10m = (now - timedelta(minutes=10)).isoformat()
+        cutoff_90s = (now - timedelta(seconds=90)).isoformat()
 
         with self._db_session() as conn:
             rows = conn.execute(
@@ -124,13 +136,24 @@ class CrawlerBotService:
                 """
                 SELECT
                     SUM(CASE WHEN is_verified = 1 THEN 1 ELSE 0 END) AS verified_cnt,
-                    MAX(crawled_at) AS last_crawled_at
+                    MAX(crawled_at) AS last_crawled_at,
+                    SUM(CASE WHEN crawled_at IS NOT NULL AND julianday(crawled_at) >= julianday(?) THEN 1 ELSE 0 END) AS recent_10m_cnt,
+                    SUM(CASE WHEN crawled_at IS NOT NULL AND julianday(crawled_at) >= julianday(?) THEN 1 ELSE 0 END) AS recent_90s_cnt,
+                    SUM(CASE WHEN status = 'completed' AND COALESCE(discovered_count, 0) >= 3 THEN 1 ELSE 0 END) AS hubs_cnt
                 FROM channels
-                """
+                """,
+                (cutoff_10m, cutoff_90s),
             ).fetchone()
             if extra is not None:
                 stats["verified"] = int(extra["verified_cnt"] or 0)
                 stats["last_crawled_at"] = extra["last_crawled_at"]
+                recent_10m = int(extra["recent_10m_cnt"] or 0)
+                recent_90s = int(extra["recent_90s_cnt"] or 0)
+                cpm = round(recent_10m / 10.0, 1)
+                stats["channels_per_min"] = cpm
+                stats["channels_per_hour"] = int(round(cpm * 60))
+                stats["hubs_count"] = int(extra["hubs_cnt"] or 0)
+                stats["is_running"] = self.is_crawling or (recent_90s > 0)
 
         return stats
 
@@ -176,10 +199,8 @@ class CrawlerBotService:
         like = f"%{q}%"
         with self._db_session() as conn:
             rows = conn.execute(
-                """
-                SELECT
-                    username, status, title, subscribers_text, about,
-                    avatar_url, is_verified, discovered_from, crawled_at
+                f"""
+                SELECT {_CHANNEL_COLUMNS}
                 FROM channels
                 WHERE LOWER(username) LIKE LOWER(?)
                    OR LOWER(COALESCE(title, '')) LIKE LOWER(?)
@@ -201,10 +222,8 @@ class CrawlerBotService:
         with self._db_session() as conn:
             if status:
                 rows = conn.execute(
-                    """
-                    SELECT
-                        username, status, title, subscribers_text, about,
-                        avatar_url, is_verified, discovered_from, crawled_at
+                    f"""
+                    SELECT {_CHANNEL_COLUMNS}
                     FROM channels
                     WHERE status = ?
                     ORDER BY (crawled_at IS NULL) ASC, crawled_at DESC, rowid DESC
@@ -214,16 +233,46 @@ class CrawlerBotService:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
-                    SELECT
-                        username, status, title, subscribers_text, about,
-                        avatar_url, is_verified, discovered_from, crawled_at
+                    f"""
+                    SELECT {_CHANNEL_COLUMNS}
                     FROM channels
                     ORDER BY (crawled_at IS NULL) ASC, crawled_at DESC, rowid DESC
                     LIMIT ?
                     """,
                     (capped,),
                 ).fetchall()
+        return [self._row_to_dict(row) for row in rows]
+
+    def top_channels(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return top Persian ``completed`` channels ordered by subscriber count."""
+        capped = max(1, min(limit, 25))
+        with self._db_session() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_CHANNEL_COLUMNS}
+                FROM channels
+                WHERE status = ?
+                ORDER BY COALESCE(subscribers_count, -1) DESC, rowid DESC
+                LIMIT ?
+                """,
+                (ChannelStatus.COMPLETED.value, capped),
+            ).fetchall()
+        return [self._row_to_dict(row) for row in rows]
+
+    def top_hubs(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return top hub channels ordered by newly discovered channel count."""
+        capped = max(1, min(limit, 25))
+        with self._db_session() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_CHANNEL_COLUMNS}
+                FROM channels
+                WHERE COALESCE(discovered_count, 0) > 0
+                ORDER BY discovered_count DESC, COALESCE(subscribers_count, -1) DESC, rowid DESC
+                LIMIT ?
+                """,
+                (capped,),
+            ).fetchall()
         return [self._row_to_dict(row) for row in rows]
 
     def requeue_errors(self) -> int:
@@ -261,9 +310,7 @@ class CrawlerBotService:
         with self._db_session() as conn:
             rows = conn.execute(
                 f"""
-                SELECT
-                    username, status, title, subscribers_text, about,
-                    avatar_url, is_verified, discovered_from, crawled_at
+                SELECT {_CHANNEL_COLUMNS}
                 FROM channels
                 WHERE status IN ({placeholders})
                 ORDER BY rowid ASC
@@ -436,6 +483,8 @@ class CrawlerBotService:
             "is_persian": status == ChannelStatus.COMPLETED.value,
             "title": row["title"],
             "subscribers_text": row["subscribers_text"],
+            "subscribers_count": row["subscribers_count"],
+            "discovered_count": int(row["discovered_count"] or 0),
             "about": row["about"],
             "avatar_url": row["avatar_url"],
             "is_verified": bool(row["is_verified"]),
@@ -479,11 +528,16 @@ def format_stats_message(stats: dict[str, Any]) -> str:
     """Format crawler statistics as an HTML-safe Persian Telegram message."""
     state_str = "🟢 در حال خزش" if stats.get("is_running") else "⚪ متوقف"
     last_crawled = html.escape(str(stats.get("last_crawled_at") or "—"))
+    cpm = stats.get("channels_per_min", 0.0)
+    cph = stats.get("channels_per_hour", 0)
+    hubs_count = stats.get("hubs_count", 0)
     return (
         "<b>📊 وضعیت خزنده کانال‌های تلگرام</b>\n"
         f"• وضعیت اجرا: {state_str}\n"
+        f"• سرعت: <code>{cpm}</code> کانال/دقیقه (<code>{cph}</code>/ساعت)\n"
         f"• کل کانال‌ها: <code>{stats.get('total', 0)}</code>\n"
         f"• ✅ فارسی (تکمیل‌شده): <code>{stats.get('completed', 0)}</code>\n"
+        f"• 🕸 هاب‌های کشف: <code>{hubs_count}</code>\n"
         f"• ⏳ در صف انتظار: <code>{stats.get('pending', 0)}</code>\n"
         f"• 🌐 غیرفارسی: <code>{stats.get('non_persian', 0)}</code>\n"
         f"• ⛔ نامعتبر / خصوصی: <code>{stats.get('invalid', 0)}</code>\n"
@@ -507,6 +561,8 @@ def format_channels_list(
         title = html.escape(str(item.get("title") or f"@{item['username']}"))
         verified = " ☑️" if item.get("is_verified") else ""
         subs = html.escape(str(item.get("subscribers_text") or "نامشخص"))
+        disc = int(item.get("discovered_count") or 0)
+        disc_part = f" | کشف: <code>{disc}</code>" if disc > 0 else ""
         status_label = _STATUS_LABELS_FA.get(
             str(item.get("status")),
             html.escape(str(item.get("status"))),
@@ -514,7 +570,7 @@ def format_channels_list(
         lines.append(
             f"{idx}. <b>{title}</b>{verified} — "
             f"<a href=\"https://t.me/s/{uname}\">@{uname}</a>\n"
-            f"   وضعیت: {status_label} | اعضا: <code>{subs}</code>"
+            f"   وضعیت: {status_label} | اعضا: <code>{subs}</code>{disc_part}"
         )
     return _truncate_html_safe("\n".join(lines))
 
@@ -561,6 +617,16 @@ async def _reject_unauthorized(update: Update) -> None:
         await update.effective_message.reply_text(msg)
 
 
+def _parse_count_arg(args: Sequence[str] | None, default: int, maximum: int) -> int:
+    """Parse an optional bounded integer count argument from a bot command."""
+    if not args:
+        return default
+    try:
+        return max(1, min(maximum, int(args[0])))
+    except ValueError:
+        return default
+
+
 def _help_text() -> str:
     return (
         "<b>🤖 ربات مدیریت خزنده کانال‌های فارسی تلگرام</b>\n\n"
@@ -572,6 +638,8 @@ def _help_text() -> str:
         "• /check &lt;یوزرنیم&gt; — بررسی فوری یک کانال و ذخیره آن\n"
         "• /search &lt;عبارت&gt; — جستجو در کانال‌های ذخیره‌شده\n"
         "• /latest [تعداد] — نمایش آخرین کانال‌های فارسی\n"
+        "• /top [تعداد] — برترین کانال‌های فارسی بر اساس تعداد اعضا\n"
+        "• /hubs [تعداد] — برترین هاب‌های کشف کانال\n"
         "• /requeue — بازگرداندن کانال‌های خطادار به صف\n"
         "• /logs [تعداد خط] — مشاهده آخرین لاگ‌ها\n"
         "• /export [وضعیت] — دریافت فایل خروجی <code>JSONL</code>"
@@ -759,16 +827,40 @@ def build_application(
         if update.effective_message is None:
             return
 
-        limit = 10
-        if context.args:
-            try:
-                limit = max(1, min(20, int(context.args[0])))
-            except ValueError:
-                limit = 10
-
+        limit = _parse_count_arg(context.args, default=10, maximum=20)
         items = svc.latest_channels(limit=limit)
         await update.effective_message.reply_text(
             format_channels_list(items, f"🆕 آخرین {len(items)} کانال فارسی"),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+    async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(bot_config, update):
+            await _reject_unauthorized(update)
+            return
+        if update.effective_message is None:
+            return
+
+        limit = _parse_count_arg(context.args, default=10, maximum=25)
+        items = svc.top_channels(limit=limit)
+        await update.effective_message.reply_text(
+            format_channels_list(items, f"🏆 برترین {len(items)} کانال فارسی (بر اساس اعضا)"),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+    async def hubs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(bot_config, update):
+            await _reject_unauthorized(update)
+            return
+        if update.effective_message is None:
+            return
+
+        limit = _parse_count_arg(context.args, default=10, maximum=25)
+        items = svc.top_hubs(limit=limit)
+        await update.effective_message.reply_text(
+            format_channels_list(items, f"🕸 برترین {len(items)} هاب کشف کانال"),
             parse_mode="HTML",
             disable_web_page_preview=True,
         )
@@ -911,6 +1003,8 @@ def build_application(
             BotCommand("check", "بررسی فوری یک کانال"),
             BotCommand("search", "جستجو در کانال‌های ذخیره‌شده"),
             BotCommand("latest", "آخرین کانال‌های فارسی"),
+            BotCommand("top", "برترین کانال‌ها بر اساس اعضا"),
+            BotCommand("hubs", "برترین هاب‌های کشف کانال"),
             BotCommand("requeue", "تلاش مجدد کانال‌های خطادار"),
             BotCommand("logs", "مشاهده لاگ‌های اخیر"),
             BotCommand("export", "دریافت خروجی JSONL"),
@@ -929,6 +1023,8 @@ def build_application(
     app.add_handler(CommandHandler("check", check_cmd))
     app.add_handler(CommandHandler("search", search_cmd))
     app.add_handler(CommandHandler("latest", latest_cmd))
+    app.add_handler(CommandHandler("top", top_cmd))
+    app.add_handler(CommandHandler("hubs", hubs_cmd))
     app.add_handler(CommandHandler("requeue", requeue_cmd))
     app.add_handler(CommandHandler("logs", logs_cmd))
     app.add_handler(CommandHandler("export", export_cmd))

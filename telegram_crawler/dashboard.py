@@ -10,13 +10,14 @@ import sqlite3
 from collections import deque
 from collections.abc import Sequence
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 from flask import Flask, Response, jsonify, request
 
 from .models import ChannelStatus, normalize_username
-from .storage import _SCHEMA_SQL
+from .storage import ensure_schema
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="fa" dir="rtl">
@@ -148,6 +149,24 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .c-invalid { color: var(--slate); }
     .c-error { color: var(--red); }
     .c-verified { color: var(--primary); }
+    .c-hubs { color: #34d399; }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      background: rgba(100, 116, 139, 0.2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .status-pill.active {
+      background: rgba(34, 197, 94, 0.15);
+      border-color: rgba(34, 197, 94, 0.45);
+      color: #86efac;
+    }
 
     .progress-wrap {
       background: var(--surface);
@@ -363,6 +382,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="subtitle">پایش زنده صف خزش، وضعیت کانال‌ها، افزودن Seed و خروجی JSONL</div>
       </div>
       <div class="toolbar">
+        <span id="crawlerStatusBadge" class="status-pill">⚪ آماده</span>
         <label class="toggle-label">
           <input type="checkbox" id="autoRefresh" checked />
           به‌روزرسانی خودکار (۵ ثانیه)
@@ -381,11 +401,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card"><div class="card-label">نامعتبر / خصوصی</div><div class="card-value c-invalid" id="stat-invalid">0</div></div>
       <div class="card"><div class="card-label">خطا</div><div class="card-value c-error" id="stat-error">0</div></div>
       <div class="card"><div class="card-label">دارای تیک تایید</div><div class="card-value c-verified" id="stat-verified">0</div></div>
+      <div class="card"><div class="card-label">تعداد هاب‌ها</div><div class="card-value c-hubs" id="stat-hubs_count">0</div></div>
     </section>
 
     <section class="progress-wrap">
       <div class="progress-meta">
         <span id="progressText">پیشرفت خزش: ۰٪</span>
+        <span id="crawlSpeed">سرعت: 0 کانال/دقیقه</span>
         <span id="lastCrawled">آخرین خزش: —</span>
       </div>
       <div class="progress-bar" aria-label="پیشرفت خزش">
@@ -423,6 +445,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           <option value="invalid">نامعتبر (invalid)</option>
           <option value="error">خطا (error)</option>
         </select>
+        <select id="sortFilter">
+          <option value="recent">جدیدترین</option>
+          <option value="subscribers">بیشترین عضو</option>
+          <option value="hubs">بیشترین کشف (Hub)</option>
+        </select>
         <input id="searchInput" type="text" placeholder="جستجو بر اساس یوزرنیم، عنوان یا توضیحات..." />
         <label class="toggle-label">
           <input type="checkbox" id="verifiedFilter" />
@@ -437,13 +464,14 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
               <th>کانال</th>
               <th>وضعیت</th>
               <th>تعداد اعضا</th>
+              <th>کشف‌شده</th>
               <th>توضیحات</th>
               <th>کشف‌شده از</th>
               <th>زمان خزش</th>
             </tr>
           </thead>
           <tbody id="channelsBody">
-            <tr><td colspan="6" class="notice">در حال بارگذاری...</td></tr>
+            <tr><td colspan="7" class="notice">در حال بارگذاری...</td></tr>
           </tbody>
         </table>
       </div>
@@ -493,9 +521,21 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     async function loadStats() {
       const res = await fetch("/api/stats");
       const data = await res.json();
-      for (const key of ["total", "completed", "pending", "non_persian", "invalid", "error", "verified"]) {
+      for (const key of ["total", "completed", "pending", "non_persian", "invalid", "error", "verified", "hubs_count"]) {
         document.getElementById("stat-" + key).textContent = data[key] ?? 0;
       }
+      const badge = document.getElementById("crawlerStatusBadge");
+      if (data.crawler_active) {
+        badge.textContent = "🟢 خزنده فعال";
+        badge.className = "status-pill active";
+      } else {
+        badge.textContent = "⚪ آماده";
+        badge.className = "status-pill";
+      }
+      const cpm = data.channels_per_min ?? 0;
+      const cph = data.channels_per_hour ?? 0;
+      document.getElementById("crawlSpeed").textContent = `سرعت: ${cpm} کانال/دقیقه (${cph}/ساعت)`;
+
       const total = data.total || 0;
       const done = total - (data.pending || 0);
       const pct = total > 0 ? Math.round((done / total) * 100) : 0;
@@ -510,10 +550,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function loadChannels() {
       const status = document.getElementById("statusFilter").value;
+      const sort = document.getElementById("sortFilter").value;
       const q = document.getElementById("searchInput").value.trim();
       const verified = document.getElementById("verifiedFilter").checked ? "1" : "";
       const params = new URLSearchParams({
         status,
+        sort,
         q,
         page: String(state.page),
         per_page: String(state.perPage)
@@ -530,7 +572,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
       const tbody = document.getElementById("channelsBody");
       if (!data.items.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="notice">موردی یافت نشد.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="notice">موردی یافت نشد.</td></tr>';
       } else {
         tbody.innerHTML = data.items.map((item) => {
           const uname = escapeHtml(item.username);
@@ -542,6 +584,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           const verifiedBadge = item.is_verified ? '<span class="verified-badge" title="تاییدشده">✓</span>' : "";
           const badgeLabel = statusLabels[item.status] || escapeHtml(item.status);
           const subs = escapeHtml(item.subscribers_text || "—");
+          const discoveredCount = escapeHtml(item.discovered_count ?? 0);
           const about = escapeHtml(truncate(item.about));
           const discovered = item.discovered_from ? `<span class="ltr">@${escapeHtml(item.discovered_from)}</span>` : "—";
           const crawled = escapeHtml(item.crawled_at || "—");
@@ -558,6 +601,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
               </td>
               <td><span class="badge b-${escapeHtml(item.status)}">${badgeLabel}</span></td>
               <td class="ltr">${subs}</td>
+              <td class="ltr">${discoveredCount}</td>
               <td><div class="about-text">${about}</div></td>
               <td>${discovered}</td>
               <td class="ltr">${crawled}</td>
@@ -622,6 +666,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       state.page = 1;
       loadChannels();
     });
+    document.getElementById("sortFilter").addEventListener("change", () => {
+      state.page = 1;
+      loadChannels();
+    });
     document.getElementById("verifiedFilter").addEventListener("change", () => {
       state.page = 1;
       loadChannels();
@@ -673,7 +721,7 @@ def _open_db(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
-    conn.executescript(_SCHEMA_SQL)
+    ensure_schema(conn)
     conn.commit()
     return conn
 
@@ -699,6 +747,18 @@ def _parse_int_arg(raw: str | None, default: int, minimum: int, maximum: int) ->
     return max(minimum, min(maximum, value))
 
 
+_CHANNEL_COLUMNS = (
+    "username, status, title, subscribers_text, subscribers_count, "
+    "discovered_count, about, avatar_url, is_verified, discovered_from, crawled_at"
+)
+
+_SORT_ORDER_SQL: dict[str, str] = {
+    "recent": "(crawled_at IS NULL) ASC, crawled_at DESC, rowid DESC",
+    "subscribers": "COALESCE(subscribers_count, -1) DESC, rowid DESC",
+    "hubs": "discovered_count DESC, COALESCE(subscribers_count, -1) DESC",
+}
+
+
 def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
     """Convert a SQLite row into a serializable channel dictionary."""
     username = row["username"]
@@ -709,6 +769,8 @@ def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
         "is_persian": status == ChannelStatus.COMPLETED.value,
         "title": row["title"],
         "subscribers_text": row["subscribers_text"],
+        "subscribers_count": row["subscribers_count"],
+        "discovered_count": int(row["discovered_count"] or 0),
         "about": row["about"],
         "avatar_url": row["avatar_url"],
         "is_verified": bool(row["is_verified"]),
@@ -738,6 +800,14 @@ def create_app(
         stats["total"] = 0
         stats["verified"] = 0
         stats["last_crawled_at"] = None
+        stats["channels_per_min"] = 0.0
+        stats["channels_per_hour"] = 0
+        stats["hubs_count"] = 0
+        stats["crawler_active"] = False
+
+        now = datetime.now(timezone.utc)
+        cutoff_10m = (now - timedelta(minutes=10)).isoformat()
+        cutoff_90s = (now - timedelta(seconds=90)).isoformat()
 
         with _db_session(db_file) as conn:
             rows = conn.execute(
@@ -754,23 +824,36 @@ def create_app(
                 """
                 SELECT
                     SUM(CASE WHEN is_verified = 1 THEN 1 ELSE 0 END) AS verified_cnt,
-                    MAX(crawled_at) AS last_crawled_at
+                    MAX(crawled_at) AS last_crawled_at,
+                    SUM(CASE WHEN crawled_at IS NOT NULL AND julianday(crawled_at) >= julianday(?) THEN 1 ELSE 0 END) AS recent_10m_cnt,
+                    SUM(CASE WHEN crawled_at IS NOT NULL AND julianday(crawled_at) >= julianday(?) THEN 1 ELSE 0 END) AS recent_90s_cnt,
+                    SUM(CASE WHEN status = 'completed' AND COALESCE(discovered_count, 0) >= 3 THEN 1 ELSE 0 END) AS hubs_cnt
                 FROM channels
-                """
+                """,
+                (cutoff_10m, cutoff_90s),
             ).fetchone()
             if extra is not None:
                 stats["verified"] = int(extra["verified_cnt"] or 0)
                 stats["last_crawled_at"] = extra["last_crawled_at"]
+                recent_10m = int(extra["recent_10m_cnt"] or 0)
+                recent_90s = int(extra["recent_90s_cnt"] or 0)
+                cpm = round(recent_10m / 10.0, 1)
+                stats["channels_per_min"] = cpm
+                stats["channels_per_hour"] = int(round(cpm * 60))
+                stats["hubs_count"] = int(extra["hubs_cnt"] or 0)
+                stats["crawler_active"] = recent_90s > 0
 
         return jsonify(stats)
 
     @app.get("/api/channels")
     def api_channels() -> Response:
         status = (request.args.get("status") or "all").strip().lower()
+        sort = (request.args.get("sort") or "recent").strip().lower()
         query = (request.args.get("q") or "").strip()
         verified_raw = (request.args.get("verified") or "").strip().lower()
         page = _parse_int_arg(request.args.get("page"), default=1, minimum=1, maximum=100_000)
         per_page = _parse_int_arg(request.args.get("per_page"), default=25, minimum=1, maximum=100)
+        order_sql = _SORT_ORDER_SQL.get(sort, _SORT_ORDER_SQL["recent"])
 
         where_clauses: list[str] = []
         params: list[Any] = []
@@ -805,12 +888,10 @@ def create_app(
 
             rows = conn.execute(
                 f"""
-                SELECT
-                    username, status, title, subscribers_text, about,
-                    avatar_url, is_verified, discovered_from, crawled_at
+                SELECT {_CHANNEL_COLUMNS}
                 FROM channels
                 {where_sql}
-                ORDER BY (crawled_at IS NULL) ASC, crawled_at DESC, rowid DESC
+                ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
                 """,
                 [*params, per_page, offset],
@@ -825,6 +906,22 @@ def create_app(
                 "pages": pages,
             }
         )
+
+    @app.get("/api/hubs")
+    def api_hubs() -> Response:
+        limit = _parse_int_arg(request.args.get("limit"), default=20, minimum=1, maximum=100)
+        with _db_session(db_file) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_CHANNEL_COLUMNS}
+                FROM channels
+                WHERE status = ? AND COALESCE(discovered_count, 0) > 0
+                ORDER BY discovered_count DESC, COALESCE(subscribers_count, -1) DESC
+                LIMIT ?
+                """,
+                (ChannelStatus.COMPLETED.value, limit),
+            ).fetchall()
+        return jsonify({"items": [_row_to_item(row) for row in rows]})
 
     @app.get("/api/logs")
     def api_logs() -> Response:
@@ -907,9 +1004,7 @@ def create_app(
         with _db_session(db_file) as conn:
             rows = conn.execute(
                 f"""
-                SELECT
-                    username, status, title, subscribers_text, about,
-                    avatar_url, is_verified, discovered_from, crawled_at
+                SELECT {_CHANNEL_COLUMNS}
                 FROM channels
                 WHERE status IN ({placeholders})
                 ORDER BY rowid ASC

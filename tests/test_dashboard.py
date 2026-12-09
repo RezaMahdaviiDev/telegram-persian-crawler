@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from telegram_crawler.dashboard import create_app
@@ -82,6 +83,9 @@ def test_dashboard_index_and_empty_stats(tmp_path: Path) -> None:
     html = index_resp.get_data(as_text=True)
     assert 'dir="rtl"' in html
     assert "داشبورد خزنده کانال‌های تلگرام" in html
+    assert "تعداد هاب‌ها" in html
+    assert 'id="sortFilter"' in html
+    assert "کشف‌شده" in html
 
     stats_resp = client.get("/api/stats")
     assert stats_resp.status_code == 200
@@ -94,6 +98,10 @@ def test_dashboard_index_and_empty_stats(tmp_path: Path) -> None:
         "total": 0,
         "verified": 0,
         "last_crawled_at": None,
+        "channels_per_min": 0.0,
+        "channels_per_hour": 0,
+        "hubs_count": 0,
+        "crawler_active": False,
     }
 
     logs_resp = client.get("/api/logs")
@@ -191,3 +199,119 @@ def test_dashboard_seeds_requeue_logs_and_export(tmp_path: Path) -> None:
     assert [row["username"] for row in lines] == ["zoomit", "digiato", "engnews"]
     assert lines[0]["is_persian"] is True
     assert lines[2]["is_persian"] is False
+
+
+def test_dashboard_speed_hubs_and_sorting(tmp_path: Path) -> None:
+    db_path = tmp_path / "scale.db"
+    output_path = tmp_path / "channels_output.jsonl"
+    now = datetime.now(timezone.utc)
+
+    async def _populate() -> None:
+        with ChannelStorage(db_path, output_path) as storage:
+            # Active within 90s and within 10m, hub with 12 discovered
+            await storage.save_result(
+                ChannelRecord(
+                    username="hub_big",
+                    status=ChannelStatus.COMPLETED,
+                    title="هاب بزرگ",
+                    subscribers_text="120K subscribers",
+                    subscribers_count=120_000,
+                    discovered_count=12,
+                    crawled_at=(now - timedelta(seconds=20)).isoformat(),
+                )
+            )
+            # Within 10m (older than 90s), hub with 5 discovered, largest subscribers
+            await storage.save_result(
+                ChannelRecord(
+                    username="mega_chan",
+                    status=ChannelStatus.COMPLETED,
+                    title="کانال بزرگ",
+                    subscribers_text="1.5M subscribers",
+                    subscribers_count=1_500_000,
+                    discovered_count=5,
+                    crawled_at=(now - timedelta(minutes=4)).isoformat(),
+                )
+            )
+            # Older than 10m, not a hub (discovered_count=1)
+            await storage.save_result(
+                ChannelRecord(
+                    username="old_chan",
+                    status=ChannelStatus.COMPLETED,
+                    title="کانال قدیمی",
+                    subscribers_text="300K subscribers",
+                    subscribers_count=300_000,
+                    discovered_count=1,
+                    crawled_at=(now - timedelta(minutes=25)).isoformat(),
+                )
+            )
+            # Non-persian with high discovered_count should not count in completed hubs_count or /api/hubs
+            await storage.save_result(
+                ChannelRecord(
+                    username="foreign_hub",
+                    status=ChannelStatus.NON_PERSIAN,
+                    title="Foreign Hub",
+                    subscribers_text="2M subscribers",
+                    subscribers_count=2_000_000,
+                    discovered_count=50,
+                    crawled_at=(now - timedelta(minutes=20)).isoformat(),
+                )
+            )
+
+    asyncio.run(_populate())
+
+    app = create_app(db_path=db_path, log_file=tmp_path / "crawler.log")
+    client = app.test_client()
+
+    stats = client.get("/api/stats").get_json()
+    assert stats["channels_per_min"] == 0.2
+    assert stats["channels_per_hour"] == 12
+    assert stats["hubs_count"] == 2
+    assert stats["crawler_active"] is True
+
+    # Sort by subscribers (descending, across all statuses)
+    by_subs = client.get("/api/channels?sort=subscribers").get_json()
+    assert [item["username"] for item in by_subs["items"]] == [
+        "foreign_hub",
+        "mega_chan",
+        "old_chan",
+        "hub_big",
+    ]
+    assert by_subs["items"][1]["subscribers_count"] == 1_500_000
+    assert by_subs["items"][3]["discovered_count"] == 12
+
+    # Sort completed by hubs
+    by_hubs = client.get("/api/channels?status=completed&sort=hubs").get_json()
+    assert [item["username"] for item in by_hubs["items"]] == [
+        "hub_big",
+        "mega_chan",
+        "old_chan",
+    ]
+
+    # /api/hubs returns completed hubs ordered by discovered_count DESC
+    hubs_resp = client.get("/api/hubs?limit=2").get_json()
+    assert [item["username"] for item in hubs_resp["items"]] == ["hub_big", "mega_chan"]
+    assert hubs_resp["items"][0]["discovered_count"] == 12
+
+
+def test_dashboard_crawler_inactive_when_stale(tmp_path: Path) -> None:
+    db_path = tmp_path / "stale.db"
+    output_path = tmp_path / "channels_output.jsonl"
+    stale_time = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+
+    async def _populate() -> None:
+        with ChannelStorage(db_path, output_path) as storage:
+            await storage.save_result(
+                ChannelRecord(
+                    username="stale_chan",
+                    status=ChannelStatus.COMPLETED,
+                    title="قدیمی",
+                    crawled_at=stale_time,
+                )
+            )
+
+    asyncio.run(_populate())
+    app = create_app(db_path=db_path, log_file=tmp_path / "crawler.log")
+    stats = app.test_client().get("/api/stats").get_json()
+    assert stats["crawler_active"] is False
+    assert stats["channels_per_min"] == 0.1
+    assert stats["channels_per_hour"] == 6

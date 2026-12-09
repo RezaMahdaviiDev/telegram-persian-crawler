@@ -7,8 +7,9 @@ import logging
 import math
 import random
 import time
+from pathlib import Path
 from types import TracebackType
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -16,6 +17,22 @@ from telegram_crawler.config import CrawlerConfig
 from telegram_crawler.models import FetchResult, normalize_username
 
 logger = logging.getLogger(__name__)
+
+
+def load_proxies(proxy_file: Path | None) -> list[str]:
+    """Load proxy URLs from ``proxy_file``, ignoring blank lines and ``#`` comments."""
+    if proxy_file is None:
+        return []
+    path = Path(proxy_file)
+    if not path.is_file():
+        return []
+    proxies: list[str] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        proxies.append(line)
+    return proxies
 
 
 class TelegramFetcher:
@@ -36,6 +53,9 @@ class TelegramFetcher:
         self._cooldown_lock = asyncio.Lock()
         self._cooldown_until: float = 0.0
         self._closed = False
+        self._delay_multiplier: float = 1.0
+        self._consecutive_ok: int = 0
+        self._client_index: int = 0
 
         headers = {
             "User-Agent": config.user_agent,
@@ -45,12 +65,69 @@ class TelegramFetcher:
             ),
             "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7",
         }
-        self._client = httpx.AsyncClient(
-            timeout=config.request_timeout,
-            follow_redirects=True,
-            headers=headers,
-            transport=transport,
+        limits = httpx.Limits(
+            max_connections=max(20, config.workers * 3),
+            max_keepalive_connections=max(10, config.workers * 2),
         )
+        if transport is not None:
+            self._clients = [
+                httpx.AsyncClient(
+                    timeout=config.request_timeout,
+                    follow_redirects=True,
+                    headers=headers,
+                    limits=limits,
+                    transport=transport,
+                )
+            ]
+        else:
+            proxies = load_proxies(config.proxy_file)
+            if proxies:
+                self._clients = [
+                    httpx.AsyncClient(
+                        timeout=config.request_timeout,
+                        follow_redirects=True,
+                        headers=headers,
+                        limits=limits,
+                        proxy=proxy_url,
+                    )
+                    for proxy_url in proxies
+                ]
+                logger.info("Initialized %d proxy HTTP clients", len(self._clients))
+            else:
+                self._clients = [
+                    httpx.AsyncClient(
+                        timeout=config.request_timeout,
+                        follow_redirects=True,
+                        headers=headers,
+                        limits=limits,
+                    )
+                ]
+        self._client = self._clients[0]
+
+    @property
+    def current_delay_multiplier(self) -> float:
+        """Current AIMD jitter multiplier applied when ``adaptive_delay`` is enabled."""
+        return self._delay_multiplier
+
+    def _next_client(self) -> httpx.AsyncClient:
+        """Pick the next HTTP client round-robin."""
+        client = self._clients[self._client_index % len(self._clients)]
+        self._client_index = (self._client_index + 1) % len(self._clients)
+        return client
+
+    def _record_ok(self) -> None:
+        if not self._config.adaptive_delay:
+            return
+        self._consecutive_ok += 1
+        if self._consecutive_ok >= 50:
+            self._delay_multiplier = max(1.0, self._delay_multiplier * 0.85)
+            self._consecutive_ok = 0
+
+    def _record_rate_limit(self) -> None:
+        if not self._config.adaptive_delay:
+            return
+        self._consecutive_ok = 0
+        self._delay_multiplier = min(10.0, self._delay_multiplier * 2.0)
 
     async def __aenter__(self) -> TelegramFetcher:
         return self
@@ -64,10 +141,11 @@ class TelegramFetcher:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the underlying `httpx.AsyncClient`."""
+        """Close all underlying ``httpx.AsyncClient`` instances."""
         if not self._closed:
             self._closed = True
-            await self._client.aclose()
+            for client in self._clients:
+                await client.aclose()
 
     async def _wait_for_cooldown(self) -> None:
         """Sleep until any active global rate-limit cooldown has elapsed."""
@@ -87,12 +165,13 @@ class TelegramFetcher:
                 self._cooldown_until = target
 
     async def _sleep_jitter(self) -> None:
-        """Sleep a random per-attempt jitter between `min_delay` and `max_delay`."""
+        """Sleep a random per-attempt jitter scaled by the AIMD delay multiplier."""
         if self._config.max_delay <= 0:
             return
         low = max(0.0, min(self._config.min_delay, self._config.max_delay))
         high = max(low, self._config.max_delay)
-        delay = random.uniform(low, high)
+        multiplier = self._delay_multiplier if self._config.adaptive_delay else 1.0
+        delay = random.uniform(low, high) * multiplier
         if delay > 0:
             await asyncio.sleep(delay)
 
@@ -121,11 +200,24 @@ class TelegramFetcher:
 
     async def fetch_channel(self, username: str) -> FetchResult:
         """Fetch `https://t.me/s/<username>` with retries, cooldowns, and redirect checks."""
+        return await self.fetch_channel_page(username, before=None)
+
+    async def fetch_channel_page(
+        self,
+        username: str,
+        before: str | None = None,
+    ) -> FetchResult:
+        """Fetch ``https://t.me/s/<username>`` (optionally ``?before=<id>``)."""
         clean_username = (
             normalize_username(username, allow_s_prefix=True)
             or username.strip().lstrip("@").lower()
         )
-        url = self.BASE_URL.format(username=clean_username)
+        base_url = self.BASE_URL.format(username=clean_username)
+        url = (
+            f"{base_url}?before={quote(str(before), safe='')}"
+            if before is not None and str(before) != ""
+            else base_url
+        )
         max_attempts = max(1, self._config.max_retries + 1)
         last_error: str | None = None
         last_status: int | None = None
@@ -139,8 +231,9 @@ class TelegramFetcher:
                 await self._wait_for_cooldown()
                 await self._sleep_jitter()
 
+                client = self._next_client()
                 try:
-                    resp = await self._client.get(url)
+                    resp = await client.get(url)
                 except httpx.TimeoutException as exc:
                     last_error = f"Timeout requesting {url}: {exc}"
                     logger.warning(
@@ -186,6 +279,7 @@ class TelegramFetcher:
             last_final_url = str(resp.url)
 
             if resp.status_code == 200:
+                self._record_ok()
                 path = urlparse(last_final_url).path
                 if not path.startswith("/s/"):
                     logger.info(
@@ -227,6 +321,7 @@ class TelegramFetcher:
                 )
 
             if resp.status_code == 429:
+                self._record_rate_limit()
                 retry_after = self._parse_retry_after(resp.headers.get("Retry-After"))
                 delay = (
                     retry_after

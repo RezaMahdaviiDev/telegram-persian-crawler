@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,8 +14,8 @@ import httpx
 
 from telegram_crawler.config import CrawlerConfig
 from telegram_crawler.engine import CrawlerEngine
-from telegram_crawler.fetcher import TelegramFetcher
-from telegram_crawler.models import ChannelStatus
+from telegram_crawler.fetcher import TelegramFetcher, load_proxies
+from telegram_crawler.models import ChannelRecord, ChannelStatus
 from telegram_crawler.storage import ChannelStorage
 
 
@@ -25,11 +26,19 @@ def _make_channel_html(
     posts: list[str] | None = None,
     verified: bool = False,
     avatar_url: str = "https://cdn.example.com/avatar.jpg",
+    before: str | None = None,
+    username: str = "chan",
 ) -> str:
     verified_html = '<i class="verified-icon"></i>' if verified else ""
     posts_html = "\n".join(
         f'<div class="tgme_widget_message_text js-message_text">{text}</div>'
         for text in (posts or [])
+    )
+    more_html = (
+        f'<a class="tme_messages_more js-messages_more" '
+        f'href="/s/{username}?before={before}" data-before="{before}">Load more</a>'
+        if before is not None
+        else ""
     )
     return f"""<!DOCTYPE html>
 <html>
@@ -51,6 +60,7 @@ def _make_channel_html(
     <div class="tgme_channel_info_description">{about}</div>
   </div>
   <div class="tgme_channel_history">
+    {more_html}
     {posts_html}
   </div>
 </body>
@@ -498,5 +508,325 @@ def test_engine_cancellation_releases_in_flight(tmp_path: Path) -> None:
     status, reclaimed = asyncio.run(scenario())
     assert status == ChannelStatus.PENDING
     assert reclaimed == ("hang_chan", None)
+
+
+def test_load_proxies_parses_file_and_handles_missing(tmp_path: Path) -> None:
+    """load_proxies ignores comments/blanks and returns [] for None or missing files."""
+    assert load_proxies(None) == []
+    assert load_proxies(tmp_path / "missing.txt") == []
+
+    proxy_file = tmp_path / "proxies.txt"
+    proxy_file.write_text(
+        "# Comment line\n\n  http://127.0.0.1:8080  \n# another comment\nsocks5://127.0.0.1:1080\n",
+        encoding="utf-8",
+    )
+    assert load_proxies(proxy_file) == [
+        "http://127.0.0.1:8080",
+        "socks5://127.0.0.1:1080",
+    ]
+
+
+def test_pagination_early_stop_after_two_zero_pages(tmp_path: Path) -> None:
+    """Deep pagination stops early once 2 consecutive history pages yield 0 new channels."""
+    requested: list[str] = []
+    pages = {
+        "/s/paginated_fa": _make_channel_html(
+            title="کانال صفحه‌بندی فارسی",
+            about="اخبار فناوری ایران @child_p1",
+            before="300",
+            username="paginated_fa",
+        ),
+        "/s/paginated_fa?before=300": _make_channel_html(
+            title="کانال صفحه‌بندی فارسی",
+            posts=["معرفی کانال @child_p2 برای همه"],
+            before="200",
+            username="paginated_fa",
+        ),
+        "/s/paginated_fa?before=200": _make_channel_html(
+            title="کانال صفحه‌بندی فارسی",
+            posts=["تکرار لینک قدیمی @child_p1 بدون کانال جدید"],
+            before="100",
+            username="paginated_fa",
+        ),
+        "/s/paginated_fa?before=100": _make_channel_html(
+            title="کانال صفحه‌بندی فارسی",
+            posts=["پست قدیمی بدون لینک جدید در تاریخچه"],
+            before="50",
+            username="paginated_fa",
+        ),
+        "/s/paginated_fa?before=50": _make_channel_html(
+            title="کانال صفحه‌بندی فارسی",
+            posts=["این صفحه نباید درخواست شود @should_not_reach"],
+            username="paginated_fa",
+        ),
+        "/s/child_p1": _make_channel_html(
+            title="فرزند اول فارسی",
+            about="اخبار فناوری و دانش به زبان فارسی",
+        ),
+        "/s/child_p2": _make_channel_html(
+            title="فرزند دوم فارسی",
+            about="تحلیل و آموزش برنامه نویسی به زبان فارسی",
+        ),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        target = request.url.path + (f"?{request.url.query.decode()}" if request.url.query else "")
+        requested.append(target)
+        html = pages.get(target)
+        if html is None:
+            return httpx.Response(404, request=request)
+        return httpx.Response(200, text=html, request=request)
+
+    config = _make_config(
+        tmp_path,
+        workers=1,
+        extra_seeds=["paginated_fa"],
+        history_pages=6,
+        max_hub_pages=6,
+    )
+
+    async def scenario():
+        with ChannelStorage(config.db_path, config.output_path) as storage:
+            async with TelegramFetcher(
+                config, transport=httpx.MockTransport(handler)
+            ) as fetcher:
+                stats = await CrawlerEngine(config, storage, fetcher).run()
+            rec = await storage.get_channel("paginated_fa")
+            return stats, rec
+
+    stats, rec = asyncio.run(scenario())
+    assert stats["completed"] == 3
+    assert "/s/paginated_fa?before=50" not in requested
+    assert "/s/should_not_reach" not in requested
+    assert rec is not None
+    assert rec.pages_crawled == 4
+    assert rec.discovered_count == 2
+
+
+def test_hub_channel_paginates_deeper_than_normal_channel(tmp_path: Path) -> None:
+    """Hub channels paginate up to max_hub_pages while normal channels cap at history_pages."""
+    requested: list[str] = []
+    pages = {
+        "/s/normal_fa": _make_channel_html(
+            title="کانال عادی فارسی",
+            subscribers="1.2K subscribers",
+            about="اخبار فناوری ایران @norm_c1",
+            before="100",
+            username="normal_fa",
+        ),
+        "/s/normal_fa?before=100": _make_channel_html(
+            title="کانال عادی فارسی",
+            posts=["معرفی @norm_c2 در تاریخچه"],
+            before="90",
+            username="normal_fa",
+        ),
+        "/s/normal_fa?before=90": _make_channel_html(
+            title="کانال عادی فارسی",
+            posts=["نباید دیده شود @norm_c3"],
+            username="normal_fa",
+        ),
+        "/s/hub_fa": _make_channel_html(
+            title="فهرست کانال‌های فارسی",
+            subscribers="80K subscribers",
+            about="تبلیغات و معرفی کانال @hub_c1 @hub_c2 @hub_c3",
+            before="400",
+            username="hub_fa",
+        ),
+        "/s/hub_fa?before=400": _make_channel_html(
+            title="فهرست کانال‌های فارسی",
+            posts=["معرفی کانال @hub_c4"],
+            before="300",
+            username="hub_fa",
+        ),
+        "/s/hub_fa?before=300": _make_channel_html(
+            title="فهرست کانال‌های فارسی",
+            posts=["معرفی کانال @hub_c5"],
+            before="200",
+            username="hub_fa",
+        ),
+        "/s/hub_fa?before=200": _make_channel_html(
+            title="فهرست کانال‌های فارسی",
+            posts=["معرفی کانال @hub_c6"],
+            before="100",
+            username="hub_fa",
+        ),
+        "/s/hub_fa?before=100": _make_channel_html(
+            title="فهرست کانال‌های فارسی",
+            posts=["فراتر از حد هاب @hub_c7"],
+            username="hub_fa",
+        ),
+    }
+
+    for child in ("norm_c1", "norm_c2", "hub_c1", "hub_c2", "hub_c3", "hub_c4", "hub_c5", "hub_c6"):
+        pages[f"/s/{child}"] = _make_channel_html(
+            title=f"کانال {child}",
+            about="کانال علمی و فناوری به زبان فارسی",
+        )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        target = request.url.path + (f"?{request.url.query.decode()}" if request.url.query else "")
+        requested.append(target)
+        html = pages.get(target)
+        if html is None:
+            return httpx.Response(404, request=request)
+        return httpx.Response(200, text=html, request=request)
+
+    config = _make_config(
+        tmp_path,
+        workers=2,
+        extra_seeds=["normal_fa", "hub_fa"],
+        history_pages=2,
+        max_hub_pages=4,
+        hub_min_discovered=3,
+    )
+
+    async def scenario():
+        with ChannelStorage(config.db_path, config.output_path) as storage:
+            async with TelegramFetcher(
+                config, transport=httpx.MockTransport(handler)
+            ) as fetcher:
+                stats = await CrawlerEngine(config, storage, fetcher).run()
+            normal_rec = await storage.get_channel("normal_fa")
+            hub_rec = await storage.get_channel("hub_fa")
+            return stats, normal_rec, hub_rec
+
+    stats, normal_rec, hub_rec = asyncio.run(scenario())
+    assert stats["completed"] == 10
+    assert "/s/normal_fa?before=90" not in requested
+    assert "/s/hub_fa?before=100" not in requested
+    assert normal_rec is not None and normal_rec.pages_crawled == 2
+    assert hub_rec is not None and hub_rec.pages_crawled == 4
+    assert hub_rec.subscribers_count == 80000
+
+
+def test_aimd_delay_multiplier_bump_and_decay(tmp_path: Path) -> None:
+    """AIMD doubles multiplier on 429 and decays by 0.85x after 50 consecutive 200s."""
+    call_count = 0
+    html = _make_channel_html(title="کانال آزمایشی", about="توضیحات فارسی کانال")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, request=request)
+        return httpx.Response(200, text=html, request=request)
+
+    config = _make_config(tmp_path, max_retries=2, adaptive_delay=True)
+
+    async def scenario() -> tuple[float, float, float]:
+        async with TelegramFetcher(
+            config, transport=httpx.MockTransport(handler)
+        ) as fetcher:
+            res1 = await fetcher.fetch_channel("aimd_chan")
+            assert res1.status_code == 200
+            after_429 = fetcher.current_delay_multiplier
+
+            for _ in range(49):
+                res = await fetcher.fetch_channel("aimd_chan")
+                assert res.status_code == 200
+            after_50_ok = fetcher.current_delay_multiplier
+
+        no_aimd_cfg = _make_config(tmp_path, max_retries=2, adaptive_delay=False)
+        call_count_disabled = 0
+
+        def handler_disabled(request: httpx.Request) -> httpx.Response:
+            nonlocal call_count_disabled
+            call_count_disabled += 1
+            if call_count_disabled == 1:
+                return httpx.Response(429, headers={"Retry-After": "0"}, request=request)
+            return httpx.Response(200, text=html, request=request)
+
+        async with TelegramFetcher(
+            no_aimd_cfg, transport=httpx.MockTransport(handler_disabled)
+        ) as fetcher_disabled:
+            await fetcher_disabled.fetch_channel("aimd_chan")
+            disabled_mult = fetcher_disabled.current_delay_multiplier
+
+        return after_429, after_50_ok, disabled_mult
+
+    after_429, after_50_ok, disabled_mult = asyncio.run(scenario())
+    assert after_429 == 2.0
+    assert abs(after_50_ok - 1.7) < 1e-9
+    assert disabled_mult == 1.0
+
+
+def test_watch_mode_hub_recrawl_and_request_stop(tmp_path: Path) -> None:
+    """--watch refills via due hub recrawls and exits cleanly on request_stop()."""
+    engine_ref: dict[str, CrawlerEngine] = {}
+    crawled_fresh: set[str] = set()
+
+    pages = {
+        "/s/hub_watch": _make_channel_html(
+            title="کانال جامع تبلیغات فارسی",
+            subscribers="90K subscribers",
+            about="معرفی کانال @fresh_one",
+            before="500",
+            username="hub_watch",
+        ),
+        "/s/hub_watch?before=500": _make_channel_html(
+            title="کانال جامع تبلیغات فارسی",
+            posts=["معرفی کانال جدید @fresh_two در تاریخچه"],
+            username="hub_watch",
+        ),
+        "/s/fresh_one": _make_channel_html(
+            title="کانال تازه اول",
+            about="اخبار فناوری و دانش به زبان فارسی",
+        ),
+        "/s/fresh_two": _make_channel_html(
+            title="کانال تازه دوم",
+            about="برنامه نویسی و هوش مصنوعی به زبان فارسی",
+        ),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        target = request.url.path + (f"?{request.url.query.decode()}" if request.url.query else "")
+        if request.url.path in ("/s/fresh_one", "/s/fresh_two"):
+            crawled_fresh.add(request.url.path)
+            if crawled_fresh == {"/s/fresh_one", "/s/fresh_two"}:
+                engine_ref["engine"].request_stop()
+        html = pages.get(target)
+        if html is None:
+            return httpx.Response(404, request=request)
+        return httpx.Response(200, text=html, request=request)
+
+    config = _make_config(
+        tmp_path,
+        workers=2,
+        watch=True,
+        idle_sleep=0.05,
+        hub_min_discovered=3,
+        hub_recrawl_hours=12.0,
+    )
+
+    async def scenario():
+        stale_iso = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        with ChannelStorage(config.db_path, config.output_path) as storage:
+            await storage.save_result(
+                ChannelRecord(
+                    username="hub_watch",
+                    status=ChannelStatus.COMPLETED,
+                    title="کانال جامع تبلیغات فارسی",
+                    subscribers_text="90K subscribers",
+                    subscribers_count=90000,
+                    discovered_count=5,
+                    pages_crawled=2,
+                    crawled_at=stale_iso,
+                )
+            )
+            async with TelegramFetcher(
+                config, transport=httpx.MockTransport(handler)
+            ) as fetcher:
+                engine = CrawlerEngine(config, storage, fetcher)
+                engine_ref["engine"] = engine
+                stats = await asyncio.wait_for(engine.run(), timeout=5.0)
+            hub_rec = await storage.get_channel("hub_watch")
+            return stats, hub_rec
+
+    stats, hub_rec = asyncio.run(scenario())
+    assert stats["completed"] == 3
+    assert stats["pending"] == 0
+    assert hub_rec is not None
+    assert hub_rec.discovered_count >= 7
+    assert hub_rec.pages_crawled >= 4
 
 

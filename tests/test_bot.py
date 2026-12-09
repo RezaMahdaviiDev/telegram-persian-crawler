@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,10 +15,12 @@ from telegram_crawler.bot import (
     BotConfig,
     CrawlerBotService,
     build_application,
+    format_stats_message,
     parse_admin_ids,
 )
 from telegram_crawler.config import CrawlerConfig
-from telegram_crawler.models import ChannelStatus
+from telegram_crawler.models import ChannelRecord, ChannelStatus
+from telegram_crawler.storage import ChannelStorage
 
 _FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -99,6 +102,9 @@ def test_bot_service_seeds_search_latest_requeue_logs_and_export(tmp_path: Path)
     empty_stats = svc.get_stats()
     assert empty_stats["total"] == 0
     assert empty_stats["is_running"] is False
+    assert empty_stats["channels_per_min"] == 0.0
+    assert empty_stats["channels_per_hour"] == 0
+    assert empty_stats["hubs_count"] == 0
 
     seed_res = svc.add_seeds(["@zoomit", "https://t.me/s/digiato", "t.me/+bad", "x"])
     assert seed_res["added"] == 2
@@ -144,6 +150,11 @@ def test_bot_service_seeds_search_latest_requeue_logs_and_export(tmp_path: Path)
     assert stats["completed"] == 1
     assert stats["invalid"] == 1
     assert stats["verified"] == 1
+    assert stats["channels_per_min"] == 0.2
+    assert stats["is_running"] is True
+    formatted = format_stats_message(stats)
+    assert "سرعت:" in formatted
+    assert "کانال/دقیقه" in formatted
 
     latest = svc.latest_channels(limit=5)
     assert len(latest) == 1
@@ -253,3 +264,92 @@ def test_bot_handlers_and_authorization(tmp_path: Path) -> None:
         assert "وضعیت خزنده" in cb_msg.replies[-1]["text"]
 
     asyncio.run(_run_handlers())
+
+
+def test_bot_top_channels_and_hubs_commands(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    now = datetime.now(timezone.utc)
+
+    async def _seed() -> None:
+        with ChannelStorage(cfg.db_path, cfg.output_path) as storage:
+            await storage.save_result(
+                ChannelRecord(
+                    username="top_one",
+                    status=ChannelStatus.COMPLETED,
+                    title="کانال اول",
+                    subscribers_text="900K subscribers",
+                    subscribers_count=900_000,
+                    discovered_count=2,
+                    crawled_at=(now - timedelta(minutes=3)).isoformat(),
+                )
+            )
+            await storage.save_result(
+                ChannelRecord(
+                    username="hub_leader",
+                    status=ChannelStatus.COMPLETED,
+                    title="هاب برتر",
+                    subscribers_text="100K subscribers",
+                    subscribers_count=100_000,
+                    discovered_count=25,
+                    crawled_at=(now - timedelta(seconds=15)).isoformat(),
+                )
+            )
+            await storage.save_result(
+                ChannelRecord(
+                    username="foreign_big",
+                    status=ChannelStatus.NON_PERSIAN,
+                    title="Foreign Big",
+                    subscribers_text="5M subscribers",
+                    subscribers_count=5_000_000,
+                    discovered_count=10,
+                    crawled_at=(now - timedelta(minutes=20)).isoformat(),
+                )
+            )
+
+    asyncio.run(_seed())
+
+    svc = CrawlerBotService(cfg)
+    stats = svc.get_stats()
+    assert stats["channels_per_min"] == 0.2
+    assert stats["channels_per_hour"] == 12
+    assert stats["hubs_count"] == 1
+    assert stats["is_running"] is True
+
+    top = svc.top_channels(limit=5)
+    assert [row["username"] for row in top] == ["top_one", "hub_leader"]
+
+    hubs = svc.top_hubs(limit=5)
+    assert [row["username"] for row in hubs] == ["hub_leader", "foreign_big", "top_one"]
+
+    bot_cfg = BotConfig(
+        token="123456:TEST_TOKEN",
+        admin_ids=frozenset({999}),
+        crawler_config=cfg,
+    )
+    app = build_application(bot_cfg, service=svc)
+    handlers_by_cmd: dict[str, Any] = {}
+    for handler in app.handlers[0]:
+        if hasattr(handler, "commands"):
+            for cmd in handler.commands:
+                handlers_by_cmd[cmd] = handler.callback
+
+    assert "top" in handlers_by_cmd
+    assert "hubs" in handlers_by_cmd
+
+    async def _run() -> None:
+        fake_bot = _FakeBot()
+        upd, msg, _ = _make_update(user_id=999)
+
+        await handlers_by_cmd["top"](upd, SimpleNamespace(args=["1"], bot=fake_bot))
+        top_text = msg.replies[-1]["text"]
+        assert "برترین 1 کانال فارسی" in top_text
+        assert "@top_one" in top_text
+        assert "@hub_leader" not in top_text
+
+        await handlers_by_cmd["hubs"](upd, SimpleNamespace(args=["2"], bot=fake_bot))
+        hubs_text = msg.replies[-1]["text"]
+        assert "برترین 2 هاب" in hubs_text
+        assert "@hub_leader" in hubs_text
+        assert "کشف: <code>25</code>" in hubs_text
+
+    asyncio.run(_run())

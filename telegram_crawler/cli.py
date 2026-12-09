@@ -20,6 +20,14 @@ async def async_main(config: CrawlerConfig) -> int:
     loop = asyncio.get_running_loop()
     stop_count = 0
 
+    logger.info(
+        "Starting crawler (workers=%d, watch=%s, history_pages=%d, max_hub_pages=%d)",
+        config.workers,
+        config.watch,
+        config.history_pages,
+        config.max_hub_pages,
+    )
+
     with ChannelStorage(
         config.db_path,
         config.output_path,
@@ -82,6 +90,8 @@ async def async_main(config: CrawlerConfig) -> int:
             print(f"  {key:12s}: {value}")
     print(f"  db_path     : {config.db_path}")
     print(f"  output_path : {config.output_path}")
+    print(f"  watch       : {config.watch}")
+    print(f"  history_pgs : {config.history_pages} (max_hub_pages={config.max_hub_pages})")
     if config.non_persian_output_path is not None:
         print(f"  non_persian : {config.non_persian_output_path}")
 

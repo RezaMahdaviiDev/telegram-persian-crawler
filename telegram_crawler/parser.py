@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup, FeatureNotFound, Tag
 
@@ -26,6 +26,25 @@ _GENERIC_OG_IMAGE_MARKERS = ("telegram.org/img/", "t_logo", "tg_logo")
 
 _MAX_SAMPLE_TEXTS = 10
 
+_HUB_KEYWORDS: tuple[str, ...] = (
+    "تبلیغات",
+    "گسترده",
+    "تبادل",
+    "فهرست",
+    "لیست کانال",
+    "دایرکتوری",
+    "معرفی کانال",
+    "تعرفه",
+    "بنر",
+    "اخبار فوری",
+)
+
+_EXTRA_DISCOVERY_SELECTORS = (
+    ".tgme_widget_message_inline_button, "
+    ".tgme_widget_message_forwarded_from_name, "
+    ".tgme_widget_message_link_preview"
+)
+
 
 def _make_soup(html: str) -> BeautifulSoup:
     """Parse HTML using lxml when available, falling back to stdlib html.parser."""
@@ -46,12 +65,45 @@ def _extract_multiline_text(element: Tag) -> str:
 
 def _scan_text_for_candidates(text: str, candidates: list[str]) -> None:
     """Collect raw @username and Telegram URL candidates from a text string."""
-    for match in _MENTION_RE.finditer(text):
+    # Replace ZWNJ (\u200c) with spaces so @username\u200c or t.me/user\u200c splits cleanly.
+    cleaned = text.replace("\u200c", " ")
+    for match in _MENTION_RE.finditer(cleaned):
         candidates.append(match.group(1))
-    for match in _TG_URL_RE.finditer(text):
-        url_cand = match.group(0).rstrip(_TRAILING_URL_PUNCT)
+    for match in _TG_URL_RE.finditer(cleaned):
+        url_cand = match.group(0).rstrip(_TRAILING_URL_PUNCT + "\u200c")
         if url_cand:
             candidates.append(url_cand)
+
+
+def _extract_next_before(soup: BeautifulSoup) -> str | None:
+    """Extract pagination cursor (``before`` message ID) from a channel preview page."""
+    for link in soup.select("a.tme_messages_more[data-before]"):
+        val = link.get("data-before")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    for link in soup.select('a[href*="before="]'):
+        href = link.get("href")
+        if not isinstance(href, str) or not href.strip():
+            continue
+        before_vals = parse_qs(urlparse(href).query).get("before")
+        if before_vals:
+            val = before_vals[0].strip()
+            if val:
+                return val
+
+    return None
+
+
+def _is_in_excluded_chrome(tag: Tag) -> bool:
+    """Return True if ``tag`` is inside the page header or footer chrome."""
+    for parent in (tag, *tag.parents):
+        classes = parent.get("class")
+        if isinstance(classes, list) and any(
+            cls in ("tgme_header", "tgme_footer") for cls in classes
+        ):
+            return True
+    return False
 
 
 def extract_discovered_usernames(
@@ -63,9 +115,10 @@ def extract_discovered_usernames(
 
     Scans ``about`` and, when ``soup`` is provided, the scoped containers
     ``.tgme_channel_info_description`` and ``.tgme_channel_history`` (both visible
-    text and ``a[href]`` attributes). Excludes invite links (``+...``, ``joinchat``),
-    ``/s/`` preview links, private ``/c/`` links, sticker links, reserved/system names,
-    invalid shapes, and ``self_username``.
+    text and ``a[href]`` attributes), as well as inline buttons, forwarded-from headers,
+    and link previews outside page header/footer chrome. Excludes invite links
+    (``+...``, ``joinchat``), ``/s/`` preview links, private ``/c/`` links, sticker
+    links, reserved/system names, invalid shapes, and ``self_username``.
     """
     raw_candidates: list[str] = []
     if about:
@@ -75,6 +128,8 @@ def extract_discovered_usernames(
         for container in soup.select(
             ".tgme_channel_info_description, .tgme_channel_history"
         ):
+            if _is_in_excluded_chrome(container):
+                continue
             container_text = container.get_text(" ", strip=True)
             if container_text:
                 _scan_text_for_candidates(container_text, raw_candidates)
@@ -82,6 +137,21 @@ def extract_discovered_usernames(
                 href = link.get("href")
                 if isinstance(href, str) and href.strip():
                     _scan_text_for_candidates(href, raw_candidates)
+
+        for widget in soup.select(_EXTRA_DISCOVERY_SELECTORS):
+            if _is_in_excluded_chrome(widget):
+                continue
+            if widget.name == "a":
+                href = widget.get("href")
+                if isinstance(href, str) and href.strip():
+                    _scan_text_for_candidates(href, raw_candidates)
+            for link in widget.select("a[href]"):
+                href = link.get("href")
+                if isinstance(href, str) and href.strip():
+                    _scan_text_for_candidates(href, raw_candidates)
+            widget_text = widget.get_text(" ", strip=True)
+            if widget_text:
+                _scan_text_for_candidates(widget_text, raw_candidates)
 
     self_norm = (
         normalize_username(self_username, allow_s_prefix=True)
@@ -224,6 +294,7 @@ def parse_channel_page(
         soup=soup,
         self_username=norm_username,
     )
+    next_before = _extract_next_before(soup)
 
     return ParsedChannel(
         username=norm_username,
@@ -235,4 +306,35 @@ def parse_channel_page(
         is_verified=is_verified,
         sample_texts=sample_texts,
         discovered_usernames=discovered_usernames,
+        next_before=next_before,
     )
+
+
+def parse_history_page(username: str, html: str) -> tuple[list[str], str | None]:
+    """Parse a paginated ``?before=...`` history page for usernames and next cursor."""
+    if not html or not html.strip():
+        return ([], None)
+    soup = _make_soup(html)
+    discovered = extract_discovered_usernames(
+        about=None,
+        soup=soup,
+        self_username=username,
+    )
+    next_before = _extract_next_before(soup)
+    return (discovered, next_before)
+
+
+def is_hub_channel(
+    title: str | None,
+    about: str | None,
+    subscribers_count: int | None,
+    page1_discovered_count: int,
+    min_discovered: int = 3,
+) -> bool:
+    """Return True if a channel is likely a high-yield discovery hub."""
+    if page1_discovered_count >= min_discovered:
+        return True
+    if (subscribers_count or 0) >= 50_000:
+        return True
+    combined = f"{title or ''}\n{about or ''}"
+    return any(keyword in combined for keyword in _HUB_KEYWORDS)
